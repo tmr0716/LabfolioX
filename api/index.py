@@ -14,7 +14,7 @@ from docx.oxml.ns import nsdecls, qn
 from docx.shared import Inches, Pt, RGBColor
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
@@ -27,6 +27,14 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request, exc: Exception):
+    return JSONResponse(
+        status_code=500,
+        content={"detail": f"Server error: {type(exc).__name__}: {exc}"},
+    )
 
 
 class AuthRequest(BaseModel):
@@ -42,14 +50,34 @@ class ExperimentContent(BaseModel):
     conclusion: str = Field(description="Short 2-3 sentence conclusion summarizing expected learning outcomes.")
 
 
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS students (
+    prn VARCHAR(64) PRIMARY KEY,
+    full_name VARCHAR(120) NOT NULL,
+    pin_hash TEXT NOT NULL,
+    branch VARCHAR(100) DEFAULT '',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS manuals (
+    id SERIAL PRIMARY KEY,
+    student_prn VARCHAR(64) NOT NULL REFERENCES students(prn) ON DELETE CASCADE,
+    subject VARCHAR(200) NOT NULL,
+    aims_text TEXT NOT NULL,
+    exp_date VARCHAR(40) DEFAULT '',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+"""
+
+
 def get_db_conn():
-    db_url = os.environ.get("DATABASE_URL")
+    db_url = os.environ.get("DATABASE_URL", "").strip()
     if not db_url:
-        raise HTTPException(status_code=500, detail="DATABASE_URL is not configured.")
-    try:
-        return psycopg.connect(db_url, autocommit=True)
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Database connection error: {exc}") from exc
+        raise RuntimeError("DATABASE_URL is not set in Vercel Environment Variables.")
+    conn = psycopg.connect(db_url, autocommit=True, connect_timeout=10)
+    with conn.cursor() as cur:
+        cur.execute(SCHEMA_SQL)
+    return conn
 
 
 def get_jwt_secret() -> str:
@@ -86,9 +114,9 @@ def get_current_student(authorization: Optional[str] = Header(default=None)) -> 
 
 
 def get_gemini_client() -> genai.Client:
-    api_key = os.environ.get("GEMINI_API_KEY")
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
-        raise HTTPException(status_code=500, detail="GEMINI_API_KEY is not configured.")
+        raise RuntimeError("GEMINI_API_KEY is not set in Vercel Environment Variables.")
     return genai.Client(api_key=api_key)
 
 
@@ -110,7 +138,7 @@ def generate_experiment_content(client: genai.Client, subject: str, aim: str, mo
         ),
     )
     if not response.text:
-        raise HTTPException(status_code=502, detail=f"Empty response from model for aim: {aim}")
+        raise RuntimeError(f"Empty response from model for aim: {aim}")
     return ExperimentContent.model_validate_json(response.text)
 
 
